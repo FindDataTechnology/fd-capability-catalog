@@ -41,8 +41,11 @@ DECLARATION = AdapterDeclaration(
 
 #: The closed set of capability kinds. A value outside this tuple is refused by
 #: the kernel's vocabulary gate before anything is written (spec:
-#: capability-catalog / "目录跑在本体内核纪律下").
-CAPABILITY_KINDS: tuple[str, ...] = ("concept", "indicator", "graph", "dataset")
+#: capability-catalog / "目录跑在本体内核纪律下"). ``capability`` is a process
+#: provider's action node (unify-data-provider-plane); it is an index entry like
+#: the others — the system's data body stays in the system.
+CAPABILITY_KINDS: tuple[str, ...] = ("concept", "indicator", "graph", "dataset",
+                                     "capability")
 
 #: Relationship kinds the catalog uses (e.g. served-by links, equivalence edges
 #: once crosswalk alignment is wired). Kept minimal for S0.
