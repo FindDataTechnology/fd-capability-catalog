@@ -15,6 +15,9 @@ Tools:
 - ``serving_edges``     — capability -> [[server, tool], ...]. Pass ``server``
   unless you really need the whole map: it is ~13 MB at 30k capabilities.
 - ``resolve_for``       — model-C effective set for a principal's server_access.
+- ``resident_for``      — runtime resident face: pack-used ∩ effective (change
+  deliver-capability-scoped-views). Degrades honestly, never an empty set.
+- ``retrieval_for``     — runtime retrieval face: paginated, effective-only.
 
 The catalog owns its db / build / refresh. Callers only pass a db path via env
 (``CAPABILITY_CATALOG_DB``) and an optional governor ``server_access``.
@@ -31,7 +34,7 @@ from typing import Any
 from .access import resolution_from_tool_grants, rules_from_server_access
 from .adapter import build_kernel
 from .projector import serving_map_from_catalog
-from .readers import assembly_view
+from .readers import assembly_view, resident_view, retrieval_view
 
 DEFAULT_SCOPE = os.getenv("CAPABILITY_CATALOG_SCOPE", "org:finddata")
 
@@ -171,6 +174,126 @@ def resolve_for(
     }
 
 
+# ── Runtime scoped views (change: deliver-capability-scoped-views) ────────────
+#
+# `resident_for` / `retrieval_for` are the SERVICE face for the two runtime
+# readers already in readers.py. They never re-cut the visibility rule: both go
+# through `resolution_from_tool_grants` then the reader. What they add is the
+# three-state degrade the readers cannot express — "empty effective face" and
+# "the catalog is down / this agent has no scope / the pack declared nothing"
+# must not look alike:
+#
+#   catalog_unavailable  the DB could not be read
+#   no_scope             the agent has no registered tool grants (fail-closed)
+#   pack_undeclared      resident only: no pack_used source (caller must fall
+#                        back to tool-level trim, not to an empty capability set)
+
+
+def _catalog(scope_id: str):
+    """(units, serving, degraded) — a DB read failure is reported, not thrown."""
+    try:
+        units = _units(scope_id)
+        return units, serving_map_from_catalog(units), None
+    except Exception as exc:  # noqa: BLE001 — any DB/open failure is "unavailable"
+        return None, None, {"reason": "catalog_unavailable", "message": str(exc)}
+
+
+def _resolve(units, serving, *, server_access, owner_server_access, pack_needs, agent_id):
+    """The shared resolution step; (resolution, degraded)."""
+    catalog_ids = {u.external_key for u in units}
+    agent_rules = _rules(server_access) or []
+    owner_rules = _rules(owner_server_access) if owner_server_access else agent_rules
+    res = resolution_from_tool_grants(
+        agent_id=agent_id,
+        agent_rules=agent_rules,
+        owner_rules=owner_rules,
+        pack_needs=pack_needs or catalog_ids,
+        serving=serving,
+        catalog_ids=catalog_ids,
+    )
+    if res.fail_closed_reason:
+        return res, {"reason": "no_scope", "message": res.fail_closed_reason}
+    return res, None
+
+
+def resident_for(
+    server_access: str,
+    pack_used: list[str] | None = None,
+    owner_server_access: str | None = None,
+    pack_needs: list[str] | None = None,
+    agent_id: str = "agent",
+    scope_id: str = DEFAULT_SCOPE,
+) -> dict[str, Any]:
+    """The runtime RESIDENT face: pack-used ∩ effective capabilities.
+
+    ``pack_used`` is the set of capability ids the current pack actually
+    references. Omit it and the caller gets ``ok: false`` with
+    ``degraded.reason == "pack_undeclared"`` — the honest signal to fall back to
+    tool-level trim, never an empty set passed off as "nothing to show".
+    """
+    units, serving, degraded = _catalog(scope_id)
+    if degraded:
+        return {"ok": False, "rows": [], "degraded": degraded}
+    res, degraded = _resolve(
+        units,
+        serving,
+        server_access=server_access,
+        owner_server_access=owner_server_access,
+        pack_needs=pack_needs,
+        agent_id=agent_id,
+    )
+    if degraded:
+        return {"ok": False, "rows": [], "degraded": degraded}
+    if not pack_used:
+        return {
+            "ok": False,
+            "rows": [],
+            "degraded": {
+                "reason": "pack_undeclared",
+                "message": "no pack_used source; caller must fall back to tool-level trim",
+            },
+        }
+    rows = resident_view(units, res, pack_used=pack_used)
+    return {"ok": True, "rows": [r.to_public() for r in rows]}
+
+
+def retrieval_for(
+    server_access: str,
+    owner_server_access: str | None = None,
+    pack_needs: list[str] | None = None,
+    query: str | None = None,
+    kind: str | None = None,
+    offset: int = 0,
+    limit: int = 20,
+    agent_id: str = "agent",
+    scope_id: str = DEFAULT_SCOPE,
+) -> dict[str, Any]:
+    """The runtime RETRIEVAL face: paginated, effective-face-only.
+
+    An unauthorized id is filtered out BEFORE paging, so it is absent from
+    ``total``, ordering and timing alike.
+    """
+    units, serving, degraded = _catalog(scope_id)
+    if degraded:
+        return {"ok": False, "page": [], "total": 0, "degraded": degraded}
+    res, degraded = _resolve(
+        units,
+        serving,
+        server_access=server_access,
+        owner_server_access=owner_server_access,
+        pack_needs=pack_needs,
+        agent_id=agent_id,
+    )
+    if degraded:
+        return {"ok": False, "page": [], "total": 0, "degraded": degraded}
+    view = retrieval_view(units, res, query=query or "", kind=kind, offset=offset, limit=limit)
+    return {
+        "ok": True,
+        "page": view["items"],
+        "total": view["total"],
+    }
+
+
 def build_mcp():
     """Construct the FastMCP server (imported lazily so the core lib avoids the dep)."""
     from fastmcp import FastMCP
@@ -187,6 +310,8 @@ def build_mcp():
     mcp.tool(serving_edges)
     mcp.tool(has_serving_edge)
     mcp.tool(resolve_for)
+    mcp.tool(resident_for)
+    mcp.tool(retrieval_for)
     return mcp
 
 
